@@ -20,6 +20,9 @@ Also written, not started: a plan to **merge all dome_* repos into one** via
 
 ### Next
 
+**Not in order.** The order across DOME packages is dome2's
+`stack/backlog-rank.md`; `make -C ~/ros2_ws/src/dome2 backlog` prints it.
+
 - **F08 (merge the brain)**: Medium, parked. Moves `behavior_manager_node`'s
   intents into dome_mission; fixes the uncoordinated `stop`.
 - **F04 (check-targets patrol)**: Low. No longer blocked except for the live

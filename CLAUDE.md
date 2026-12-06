@@ -42,6 +42,15 @@ All process files live under `process/`: literate docs in
 - **dome_nav_msgs** — `ExploreArea.action` (ament_cmake interface package).
 - **dome_semantic_msgs** — `SemanticTarget` / `SemanticTargetArray` messages.
 
+## Larger project
+
+This repo is part of the DOME larger project; **dome2 is the lead repo**.
+The rank file is the only ranking of open work across the DOME packages.
+Only the user changes it: propose a change and wait.
+
+- **Rank file:** `~/ros2_ws/src/dome2/stack/backlog-rank.md`
+- **Backlog command:** `make -C ~/ros2_ws/src/dome2 backlog`
+
 ## Commands
 
 This is a ROS 2 ament_python package, not a `uv` project; there is no Makefile.
