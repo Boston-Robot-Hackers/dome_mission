@@ -17,6 +17,7 @@
   <depend>action_msgs</depend>
   <depend>nav2_msgs</depend>
   <depend>dome_nav_msgs</depend>
+  <exec_depend>dome_common</exec_depend>
   <depend>dome_semantic_msgs</depend>
 
   <exec_depend>better_launch</exec_depend>

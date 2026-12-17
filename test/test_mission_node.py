@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # test_mission_node.py — TF03 T04: /intent payloads drive the node's FSM
 # Author: Pito Salas and Claude Code
-# Version: 1
+# Version: 2
 # Created: 2026-11-22
-# Updated: 2026-11-22
+# Updated: 2026-12-17
 # Open Source Under MIT license
 
 import json
 import math
+from unittest.mock import MagicMock
 
 import pytest
 import rclpy
@@ -73,16 +74,40 @@ def test_mission_state_published_on_startup(node):
 
 def test_mission_state_published_on_transition(node):
     # F22 T02: every /intent-driven FSM transition re-publishes the new state,
-    # alongside the existing "intent ... -> state ..." log line. Published
-    # right after on_intent's own transition, before any commands it triggers
-    # run (those can drive further, separately-unpublished transitions —
-    # e.g. exploration_start with no live server settles back to IDLE).
+    # alongside the existing "intent ... -> state ..." log line. With no live
+    # server the work ends at once, and that is published too.
     published = []
     node.state_pub.publish = lambda msg: published.append(msg.data)
 
     node.on_intent(intent_msg("exploration_start"))
 
-    assert published == [State.EXPLORING.name]
+    assert published == [State.EXPLORING.name, State.IDLE.name]
+
+
+def answer(future_mock, value):
+    """Deliver an action server's answer to whoever waits on the fake future."""
+    future_mock.result.return_value = value
+    future_mock.add_done_callback.call_args.args[0](future_mock)
+
+
+def test_state_is_published_when_exploring_ends(node):
+    client = node.explore_goal.client = node.explore_client = MagicMock()
+    published = []
+    node.state_pub.publish = lambda msg: published.append(msg.data)
+    node.on_intent(intent_msg("exploration_start"))
+    handle = MagicMock(accepted=True)
+    answer(client.send_goal_async.return_value, handle)
+    answer(handle.get_result_async.return_value, MagicMock())
+    assert published == [State.EXPLORING.name, State.IDLE.name]
+
+
+def test_stop_before_the_explorer_accepts_still_cancels(node):
+    client = node.explore_goal.client = node.explore_client = MagicMock()
+    node.on_intent(intent_msg("exploration_start"))
+    node.on_intent(intent_msg("exploration_stop"))
+    handle = MagicMock(accepted=True)
+    answer(client.send_goal_async.return_value, handle)
+    handle.cancel_goal_async.assert_called_once()
 
 
 def test_malformed_intent_is_ignored(node):

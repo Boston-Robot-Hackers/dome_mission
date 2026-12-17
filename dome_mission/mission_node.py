@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # mission_node.py — ROS node: owns /intent, drives the mission FSM
 # Author: Pito Salas and Claude Code
-# Version: 1
+# Version: 2
 # Created: 2026-11-22
-# Updated: 2026-11-22
+# Updated: 2026-12-17
 # Open Source Under MIT license
 
 """Mission-sequencing node (F03).
@@ -27,6 +27,7 @@ import math
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from dome_common.single_goal import SingleGoal
 from dome_nav_msgs.action import ExploreArea
 from dome_semantic_msgs.msg import SemanticTargetArray
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
@@ -62,10 +63,10 @@ class MissionNode(Node):
         self.fsm = MissionFsm()
         self.store = SemanticTargetStore()
         self.robot_xy = None
-        self.drive_goal_handle = None
-        self.explore_goal_handle = None
         self.nav_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
         self.explore_client = ActionClient(self, ExploreArea, "explore_area")
+        self.drive_goal = SingleGoal(self.nav_client)
+        self.explore_goal = SingleGoal(self.explore_client)
         self.intent_sub = self.create_subscription(
             String, "/intent", self.on_intent, 10
         )
@@ -87,6 +88,11 @@ class MissionNode(Node):
         msg = String()
         msg.data = self.fsm.state.name
         self.state_pub.publish(msg)
+
+    def finish(self, outcome: Outcome):
+        """The work under way has ended: tell the FSM, and publish its new state."""
+        self.fsm.on_done(outcome)
+        self.publish_mission_state()
 
     # Called on each /intent message (intent_sub).
     def on_intent(self, msg: String):
@@ -141,58 +147,42 @@ class MissionNode(Node):
     def execute(self, command: Command):
         handlers = {
             CommandType.DRIVE_TO_TARGET: lambda: self.drive_to_label(command.label),
-            CommandType.CANCEL_DRIVE: self.cancel_drive,
+            CommandType.CANCEL_DRIVE: self.drive_goal.cancel,
             CommandType.START_EXPLORE: lambda: self.start_explore(command.map_name),
-            CommandType.CANCEL_EXPLORE: self.cancel_explore,
+            CommandType.CANCEL_EXPLORE: self.explore_goal.cancel,
         }
         handlers[command.type]()
 
     def start_explore(self, map_name: str):
         if not self.explore_client.server_is_ready():
             self.get_logger().error("ExploreArea server unavailable")
-            self.fsm.on_done(Outcome.STOPPED)
+            self.finish(Outcome.STOPPED)
             return
         goal = ExploreArea.Goal()
         goal.map_name = map_name
-        send_future = self.explore_client.send_goal_async(goal)
-        send_future.add_done_callback(self.on_explore_response)
+        self.explore_goal.send(goal, self.on_explore_rejected, self.on_explore_result)
         self.get_logger().info(f"Exploring (map_name={map_name!r})")
 
-    # Called by rclpy as the done-callback on start_explore's send_goal_async future.
-    def on_explore_response(self, future):
-        handle = future.result()
-        if not handle.accepted:
-            self.get_logger().warning("Explore goal rejected")
-            self.fsm.on_done(Outcome.STOPPED)
-            return
-        self.explore_goal_handle = handle
-        handle.get_result_async().add_done_callback(self.on_explore_result)
+    def on_explore_rejected(self):
+        self.get_logger().warning("Explore goal rejected")
+        self.finish(Outcome.STOPPED)
 
-    # Called by rclpy as the done-callback on the accepted goal's get_result_async future.
-    def on_explore_result(self, future):
-        self.explore_goal_handle = None
-        outcome = EXPLORE_OUTCOMES.get(future.result().result.outcome, Outcome.STOPPED)
-        self.fsm.on_done(outcome)
-
-    def cancel_explore(self):
-        if self.explore_goal_handle is not None:
-            self.explore_goal_handle.cancel_goal_async()
-            self.explore_goal_handle = None
+    def on_explore_result(self, response):
+        self.finish(EXPLORE_OUTCOMES.get(response.result.outcome, Outcome.STOPPED))
 
     def drive_to_label(self, label: str):
         target = self.store.resolve(label, self.robot_xy)
         if target is None:
             self.get_logger().warning(f"No confirmed target for label {label!r}")
-            self.fsm.on_done(Outcome.DRIVE_FAILED)
+            self.finish(Outcome.DRIVE_FAILED)
             return
         if not self.nav_client.wait_for_server(timeout_sec=1.0):
             self.get_logger().error("NavigateToPose server unavailable")
-            self.fsm.on_done(Outcome.DRIVE_FAILED)
+            self.finish(Outcome.DRIVE_FAILED)
             return
         goal = NavigateToPose.Goal()
         goal.pose = self.goal_pose(target)
-        send_future = self.nav_client.send_goal_async(goal)
-        send_future.add_done_callback(self.on_goal_response)
+        self.drive_goal.send(goal, self.on_drive_rejected, self.on_drive_result)
         self.get_logger().info(f"Driving to {label!r} at ({target.x_m}, {target.y_m})")
 
     def goal_pose(self, target: TargetPose) -> PoseStamped:
@@ -205,29 +195,13 @@ class MissionNode(Node):
         pose.pose.orientation.w = math.cos(target.yaw_rad / 2.0)
         return pose
 
-    # Called by rclpy as the done-callback on drive_to_label's send_goal_async future.
-    def on_goal_response(self, future):
-        handle = future.result()
-        if not handle.accepted:
-            self.get_logger().warning("Drive goal rejected")
-            self.fsm.on_done(Outcome.DRIVE_FAILED)
-            return
-        self.drive_goal_handle = handle
-        handle.get_result_async().add_done_callback(self.on_drive_result)
+    def on_drive_rejected(self):
+        self.get_logger().warning("Drive goal rejected")
+        self.finish(Outcome.DRIVE_FAILED)
 
-    # Called by rclpy as the done-callback on the accepted goal's get_result_async future.
-    def on_drive_result(self, future):
-        self.drive_goal_handle = None
-        status = future.result().status
-        if status == GoalStatus.STATUS_SUCCEEDED:
-            self.fsm.on_done(Outcome.ARRIVED)
-        else:
-            self.fsm.on_done(Outcome.DRIVE_FAILED)
-
-    def cancel_drive(self):
-        if self.drive_goal_handle is not None:
-            self.drive_goal_handle.cancel_goal_async()
-            self.drive_goal_handle = None
+    def on_drive_result(self, response):
+        is_there = response.status == GoalStatus.STATUS_SUCCEEDED
+        self.finish(Outcome.ARRIVED if is_there else Outcome.DRIVE_FAILED)
 
 
 def main(args=None):
