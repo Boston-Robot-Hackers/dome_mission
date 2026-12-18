@@ -1,53 +1,88 @@
 #!/usr/bin/env python3
 # mission_node.py — ROS node: owns /intent, drives the mission FSM
 # Author: Pito Salas and Claude Code
-# Version: 2
+# Version: 3
 # Created: 2026-11-22
 # Updated: 2026-12-17
 # Open Source Under MIT license
 
-"""Mission-sequencing node (F03).
+"""Mission-sequencing node: the one handler of `/intent`.
 
-Owns `/intent` (TF03 T04): deserializes each payload, maps it to a mission Intent
-(intent_parser), drives the pure MissionFsm, and executes the emitted primitive
-commands. The FSM/parser/resolver hold the logic; this node is the ROS seam.
+Each `dome_mission_msgs/Intent` is one of two kinds:
 
-Go-to-target (TF03 T05): subscribes the typed `SemanticTargetArray`, keeps a pure
-`SemanticTargetStore`, and on a DRIVE_TO_TARGET command resolves the label to a
-map-frame pose (nearest to the robot) and drives there via Nav2 `NavigateToPose`
-directly — no dome_nav hop. A missing label fails the behavior cleanly
-(on_done(DRIVE_FAILED)) so the FSM returns to IDLE.
+- **A question** (describe_scene, list_objects, get_status, get_help) is answered
+  aloud by `QueryHandlers` and changes nothing.
+- **Anything else** goes to the pure `MissionFsm`, and this node carries out the
+  commands it returns: dome_nav's `ExploreArea` action to explore, Nav2's
+  `NavigateToPose` to drive to a labelled target, Nav2's `Spin` to turn.
 
-Explore (START_EXPLORE / CANCEL_EXPLORE) drives dome_nav's ExploreArea action;
-the terminal outcome feeds back into the FSM (on_done). Go-to-target uses Nav2
-NavigateToPose directly (above).
+Design:
+
+- **One thread, and no handler waits.** A handler sends its goal and returns; the
+  answer comes to a callback. So a stop is heard while anything else is under way.
+- **A stop cancels every goal, whoever sent it**: this node's own, and any on the
+  explorer and Nav2 action servers, with an empty cancel request to each. A goal
+  from rviz2 or `dm explore-start` ends too. It does not latch the master stop.
+- **Motion needs its action server.** With none (Nav2 is not running), a turn is
+  refused aloud and a drive or an exploration fails back to IDLE.
+- **A drive goes to the target nearest the robot**, whose pose is read from TF
+  (`map` to `base_footprint`). With no pose yet, it goes to the first match.
+- **`/mission/state` follows every change**, including the end of the work.
 """
 
+import functools
 import math
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from dome_common.single_goal import SingleGoal
+from dome_mission_msgs.msg import Intent as IntentMsg
 from dome_nav_msgs.action import ExploreArea
 from dome_semantic_msgs.msg import SemanticTargetArray
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from nav2_msgs.action import NavigateToPose
+from dome_voice_msgs.msg import Announcement
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose, Spin
 from rclpy.action import ActionClient
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile
 from std_msgs.msg import String
+from tf2_ros import Buffer, TransformException, TransformListener
 
-from dome_mission.intent_parser import parse_intent
 from dome_mission.label_resolver import (
     SemanticTargetStore,
     TargetPose,
     yaw_from_quaternion,
 )
-from dome_mission.mission_fsm import Command, CommandType, MissionFsm, Outcome
+from dome_mission.mission_fsm import (
+    Command,
+    CommandType,
+    Intent,
+    MissionFsm,
+    Outcome,
+)
+from dome_mission.query_handlers import QueryHandlers
+from dome_mission.query_replies import TURN_REFUSED_TEXT
 
 EXPECTED_SCHEMA_VERSION = 1
 SEMANTIC_TARGETS_TOPIC = "/semantic/targets"
+
+ANNOUNCEMENT_SOURCE = "mission_node"
+TURN_TIME_ALLOWANCE_S = 15
+
+MISSION_INTENTS = {
+    IntentMsg.STOP: Intent.STOP,
+    IntentMsg.TURN_LEFT: Intent.TURN_LEFT,
+    IntentMsg.TURN_RIGHT: Intent.TURN_RIGHT,
+    IntentMsg.EXPLORATION_START: Intent.EXPLORE_START,
+    IntentMsg.EXPLORATION_STOP: Intent.EXPLORE_STOP,
+    IntentMsg.NAVIGATION_GO: Intent.GO_TO_TARGET,
+    IntentMsg.NAVIGATION_CANCEL: Intent.CANCEL,
+}
+
+# A stop cancels every goal on these, the explorer first so that it sends no new one.
+STOPPED_ACTIONS = ("explore_area", "navigate_to_pose", "navigate_through_poses", "spin")
 
 # ExploreArea result outcome (uint8) -> mission Outcome.
 EXPLORE_OUTCOMES = {
@@ -62,19 +97,25 @@ class MissionNode(Node):
         super().__init__("mission_node")
         self.fsm = MissionFsm()
         self.store = SemanticTargetStore()
-        self.robot_xy = None
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
         self.nav_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
         self.explore_client = ActionClient(self, ExploreArea, "explore_area")
+        self.spin_client = ActionClient(self, Spin, "spin")
         self.drive_goal = SingleGoal(self.nav_client)
         self.explore_goal = SingleGoal(self.explore_client)
+        self.turn_goal = SingleGoal(self.spin_client)
+        self.cancellers = [
+            self.create_client(CancelGoal, f"{action}/_action/cancel_goal")
+            for action in STOPPED_ACTIONS
+        ]
+        self.announcement_pub = self.create_publisher(Announcement, "/announcement", 10)
+        self.queries = QueryHandlers(self)
         self.intent_sub = self.create_subscription(
-            String, "/intent", self.on_intent, 10
+            IntentMsg, "/intent", self.on_intent, 10
         )
         self.targets_sub = self.create_subscription(
             SemanticTargetArray, SEMANTIC_TARGETS_TOPIC, self.on_semantic_targets, 10
-        )
-        self.amcl_sub = self.create_subscription(
-            PoseWithCovarianceStamped, "/amcl_pose", self.on_amcl_pose, 10
         )
         state_qos = QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub = self.create_publisher(String, "/mission/state", state_qos)
@@ -94,17 +135,32 @@ class MissionNode(Node):
         self.fsm.on_done(outcome)
         self.publish_mission_state()
 
-    # Called on each /intent message (intent_sub).
-    def on_intent(self, msg: String):
-        parsed = parse_intent(msg.data)
-        if parsed is None:
-            self.get_logger().warning(f"Malformed or unknown intent: {msg.data!r}")
-            return
-        commands = self.fsm.on_intent(
-            parsed.intent, label=parsed.label, map_name=parsed.map_name
+    def announce(self, text: str):
+        """Say `text`, as the answer to whoever asked."""
+        self.announcement_pub.publish(
+            Announcement(
+                text=text,
+                priority=Announcement.PRIORITY_QUERY_REPLY,
+                stamp=self.get_clock().now().to_msg(),
+                source=ANNOUNCEMENT_SOURCE,
+            )
         )
+        self.get_logger().info(f"Said: {text}")
+
+    # Called on each /intent message (intent_sub).
+    def on_intent(self, msg: IntentMsg):
+        answer = self.queries.handlers.get(msg.name)
+        if answer is not None:
+            self.get_logger().info(f"intent {msg.name} from {msg.source}")
+            answer()
+            return
+        intent = MISSION_INTENTS.get(msg.name)
+        if intent is None:
+            self.get_logger().warning(f"Unknown intent {msg.name!r} from {msg.source}")
+            return
+        commands = self.fsm.on_intent(intent, label=msg.label, map_name=msg.map_name)
         self.get_logger().info(
-            f"intent {parsed.intent.name} -> state {self.fsm.state.name}"
+            f"intent {msg.name} from {msg.source} -> state {self.fsm.state.name}"
         )
         self.publish_mission_state()
         for command in commands:
@@ -139,10 +195,16 @@ class MissionNode(Node):
             )
         self.store.update(kept)
 
-    # Called on each /amcl_pose message (amcl_sub).
-    def on_amcl_pose(self, msg: PoseWithCovarianceStamped):
-        position = msg.pose.pose.position
-        self.robot_xy = (position.x, position.y)
+    def robot_xy(self) -> tuple[float, float] | None:
+        """Where the robot is on the map, or None while TF has no answer."""
+        try:
+            pose = self.tf_buffer.lookup_transform(
+                "map", "base_footprint", rclpy.time.Time()
+            )
+        except TransformException as error:
+            self.get_logger().warning(f"No pose on the map yet: {error}")
+            return None
+        return (pose.transform.translation.x, pose.transform.translation.y)
 
     def execute(self, command: Command):
         handlers = {
@@ -150,8 +212,26 @@ class MissionNode(Node):
             CommandType.CANCEL_DRIVE: self.drive_goal.cancel,
             CommandType.START_EXPLORE: lambda: self.start_explore(command.map_name),
             CommandType.CANCEL_EXPLORE: self.explore_goal.cancel,
+            CommandType.TURN: lambda: self.turn(command.turn_rad),
+            CommandType.CANCEL_EVERY_GOAL: self.cancel_every_goal,
         }
         handlers[command.type]()
+
+    def cancel_every_goal(self):
+        """Give up this node's goals, then cancel every goal on each action server."""
+        for goal in (self.explore_goal, self.drive_goal, self.turn_goal):
+            goal.cancel()
+        for canceller in self.cancellers:
+            if canceller.service_is_ready():
+                canceller.call_async(CancelGoal.Request())
+
+    def on_rejected(self, outcome: Outcome):
+        self.get_logger().warning(f"Goal rejected: {outcome.name}")
+        self.finish(outcome)
+
+    def on_nav2_result(self, good: Outcome, bad: Outcome, response):
+        is_done = response.status == GoalStatus.STATUS_SUCCEEDED
+        self.finish(good if is_done else bad)
 
     def start_explore(self, map_name: str):
         if not self.explore_client.server_is_ready():
@@ -160,29 +240,35 @@ class MissionNode(Node):
             return
         goal = ExploreArea.Goal()
         goal.map_name = map_name
-        self.explore_goal.send(goal, self.on_explore_rejected, self.on_explore_result)
+        self.explore_goal.send(
+            goal,
+            functools.partial(self.on_rejected, Outcome.STOPPED),
+            self.on_explore_result,
+        )
         self.get_logger().info(f"Exploring (map_name={map_name!r})")
-
-    def on_explore_rejected(self):
-        self.get_logger().warning("Explore goal rejected")
-        self.finish(Outcome.STOPPED)
 
     def on_explore_result(self, response):
         self.finish(EXPLORE_OUTCOMES.get(response.result.outcome, Outcome.STOPPED))
 
     def drive_to_label(self, label: str):
-        target = self.store.resolve(label, self.robot_xy)
+        target = self.store.resolve(label, self.robot_xy())
         if target is None:
             self.get_logger().warning(f"No confirmed target for label {label!r}")
             self.finish(Outcome.DRIVE_FAILED)
             return
-        if not self.nav_client.wait_for_server(timeout_sec=1.0):
+        if not self.nav_client.server_is_ready():
             self.get_logger().error("NavigateToPose server unavailable")
             self.finish(Outcome.DRIVE_FAILED)
             return
         goal = NavigateToPose.Goal()
         goal.pose = self.goal_pose(target)
-        self.drive_goal.send(goal, self.on_drive_rejected, self.on_drive_result)
+        self.drive_goal.send(
+            goal,
+            functools.partial(self.on_rejected, Outcome.DRIVE_FAILED),
+            functools.partial(
+                self.on_nav2_result, Outcome.ARRIVED, Outcome.DRIVE_FAILED
+            ),
+        )
         self.get_logger().info(f"Driving to {label!r} at ({target.x_m}, {target.y_m})")
 
     def goal_pose(self, target: TargetPose) -> PoseStamped:
@@ -195,13 +281,22 @@ class MissionNode(Node):
         pose.pose.orientation.w = math.cos(target.yaw_rad / 2.0)
         return pose
 
-    def on_drive_rejected(self):
-        self.get_logger().warning("Drive goal rejected")
-        self.finish(Outcome.DRIVE_FAILED)
-
-    def on_drive_result(self, response):
-        is_there = response.status == GoalStatus.STATUS_SUCCEEDED
-        self.finish(Outcome.ARRIVED if is_there else Outcome.DRIVE_FAILED)
+    def turn(self, turn_rad: float):
+        """Turn in place by `turn_rad`, positive to the left."""
+        if not self.spin_client.server_is_ready():
+            self.get_logger().warning("Spin server unavailable; turn refused")
+            self.announce(TURN_REFUSED_TEXT)
+            self.finish(Outcome.TURN_FAILED)
+            return
+        goal = Spin.Goal()
+        goal.target_yaw = turn_rad
+        goal.time_allowance.sec = TURN_TIME_ALLOWANCE_S
+        self.turn_goal.send(
+            goal,
+            functools.partial(self.on_rejected, Outcome.TURN_FAILED),
+            functools.partial(self.on_nav2_result, Outcome.TURNED, Outcome.TURN_FAILED),
+        )
+        self.get_logger().info(f"Turning {math.degrees(turn_rad):.0f} degrees")
 
 
 def main(args=None):

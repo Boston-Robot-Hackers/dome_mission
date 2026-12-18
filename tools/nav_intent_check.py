@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # nav_intent_check.py — diagnostic: test dome_mission go-to-target on live stack
 # Author: Pito Salas and Claude Code
-# Version: 1
+# Version: 2
 # Created: 2026-11-22
-# Updated: 2026-11-22
+# Updated: 2026-12-17
 # Open Source Under MIT license
 
 """Live diagnostic for the dome_mission go-to-target behavior (F03 / TF03 T05).
@@ -22,18 +22,17 @@ Usage: python3 tools/nav_intent_check.py
 Requires: the dome_mission + Nav2 stack running, AMCL converged.
 """
 
-import json
 import math
 import sys
 import time
 
 import rclpy
 from builtin_interfaces.msg import Time
+from dome_mission_msgs.msg import Intent
 from dome_semantic_msgs.msg import SemanticTarget, SemanticTargetArray
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import String
 
 LABEL = "chair"
 GOAL_DIST_M = 0.50
@@ -56,7 +55,7 @@ class NavIntentChecker(Node):
         self.targets_pub = self.create_publisher(
             SemanticTargetArray, "/semantic/targets", 10
         )
-        self.intent_pub = self.create_publisher(String, "/intent", 10)
+        self.intent_pub = self.create_publisher(Intent, "/intent", 10)
 
     def on_amcl_pose(self, msg: PoseWithCovarianceStamped):
         self.current_pose = msg.pose.pose
@@ -109,10 +108,7 @@ class NavIntentChecker(Node):
             self.spin_for(0.1)
 
     def send_intent(self):
-        msg = String()
-        msg.data = json.dumps(
-            {"name": "navigation_go", "source": "tool", "slots": {"label": LABEL}}
-        )
+        msg = Intent(name=Intent.NAVIGATION_GO, source="tool", label=LABEL)
         self.wait_for_subscriber(self.intent_pub)
         self.intent_pub.publish(msg)
         self.spin_for(0.2)

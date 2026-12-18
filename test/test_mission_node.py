@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 # test_mission_node.py — TF03 T04: /intent payloads drive the node's FSM
 # Author: Pito Salas and Claude Code
-# Version: 2
+# Version: 3
 # Created: 2026-11-22
 # Updated: 2026-12-17
 # Open Source Under MIT license
 
-import json
 import math
 from unittest.mock import MagicMock
 
 import pytest
 import rclpy
+from dome_mission_msgs.msg import Intent
 from dome_semantic_msgs.msg import SemanticTarget, SemanticTargetArray
-from std_msgs.msg import String
 
 from dome_mission.label_resolver import TargetPose
 from dome_mission.mission_fsm import State
@@ -35,9 +34,7 @@ def node():
 
 
 def intent_msg(name, slots=None):
-    msg = String()
-    msg.data = json.dumps({"name": name, "source": "cli", "slots": slots or {}})
-    return msg
+    return Intent(name=name, source="test", **(slots or {}))
 
 
 def test_intent_subscription_exists(node):
@@ -110,11 +107,10 @@ def test_stop_before_the_explorer_accepts_still_cancels(node):
     handle.cancel_goal_async.assert_called_once()
 
 
-def test_malformed_intent_is_ignored(node):
-    bad = String()
-    bad.data = "{not json"
-    node.on_intent(bad)
-    assert node.fsm.state is State.IDLE
+def test_unknown_intent_is_ignored(node):
+    node.fsm.state = State.EXPLORING
+    node.on_intent(intent_msg("make_tea"))
+    assert node.fsm.state is State.EXPLORING
 
 
 # --- T05 go-to-target: semantic ingest + resolution ---

@@ -9,13 +9,16 @@ mission FSM that composes dome_nav primitives (`ExploreArea` action) and Nav2
 Pure/ROS split (dome_nav L0/L1 convention):
 
 - **`mission_fsm.py`** — pure, ROS-free FSM. States `IDLE / EXPLORING /
-  LOCATING / GOING_TO_TARGET`; intent + behavior-completion driven; emits
+  LOCATING / GOING_TO_TARGET / TURNING`; intent + behavior-completion driven; emits
   primitive `Command`s.
 
-- **`intent_parser.py`** — pure `/intent` JSON → mission `Intent` mapping.
+- **`query_replies.py`** and **`query_handlers.py`** — the spoken answers to
+  `describe_scene`, `list_objects`, `get_status` and `get_help`: the wording
+  (pure) and the ROS side.
 
-- **`mission_node.py`** — thin ROS seam: subscribes `/intent`, drives the FSM,
-  executes commands (ExploreArea / NavigateToPose action clients).
+- **`mission_node.py`** — thin ROS seam: subscribes `/intent`
+  (`dome_mission_msgs/Intent`), drives the FSM, executes commands (ExploreArea,
+  NavigateToPose and Spin action clients). A stop cancels every goal.
 
 ## Build
 

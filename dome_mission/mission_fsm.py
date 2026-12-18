@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # mission_fsm.py — pure ROS-free mission-sequencing FSM
 # Author: Pito Salas and Claude Code
-# Version: 1
+# Version: 2
 # Created: 2026-11-22
-# Updated: 2026-11-22
+# Updated: 2026-12-17
 # Open Source Under MIT license
 
 """Pure, ROS-free mission-sequencing FSM (F03 / TF03 T03).
 
 Maps intent events and behavior-completion outcomes to state transitions and
 emitted primitive commands. The ROS layer (mission_node) executes those commands
-against the dome_nav ExploreArea action and Nav2 NavigateToPose; this module
-knows nothing about ROS, actions, or label->pose resolution (dome_mission T05).
+against the dome_nav ExploreArea action and Nav2's NavigateToPose and Spin; this
+module knows nothing about ROS, actions, or label->pose resolution.
 
 Behaviors:
   - explore:        IDLE -> EXPLORING -> IDLE (done on no-frontiers / stop)
@@ -20,6 +20,11 @@ Behaviors:
                     LOCATING drives the same explore primitive, differing only
                     in mission intent/telemetry)
   - go to target:   IDLE -> GOING_TO_TARGET -> IDLE (drive to a resolved target)
+  - turn:           IDLE -> TURNING -> IDLE (a quarter turn, in place)
+
+STOP differs from the other aborts: it applies in every state, IDLE included,
+and tells the ROS layer to cancel every goal, since another node may have sent
+the one that is running.
 
 Boundary decision (F03 open q, settled 2026-07-31): per-goal stop/abort
 authority (goal timeouts, STUCK_T_S, blacklist exhaustion, per-goal
@@ -29,6 +34,7 @@ intents and the single terminal ExploreArea outcome (EXPLORED_DONE / STOPPED /
 NO_TARGETS_BLOCKED).
 """
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -38,6 +44,7 @@ class State(Enum):
     EXPLORING = auto()
     LOCATING = auto()
     GOING_TO_TARGET = auto()
+    TURNING = auto()
 
 
 class Intent(Enum):
@@ -46,17 +53,22 @@ class Intent(Enum):
     LOCATE_START = auto()
     GO_TO_TARGET = auto()
     CANCEL = auto()
+    STOP = auto()
+    TURN_LEFT = auto()
+    TURN_RIGHT = auto()
 
 
 class Outcome(Enum):
     """Terminal behavior results. Explore outcomes mirror the ExploreArea action
-    result; drive outcomes summarize a NavigateToPose result."""
+    result; drive and turn outcomes summarize a Nav2 action's result."""
 
     EXPLORED_DONE = auto()
     STOPPED = auto()
     NO_TARGETS_BLOCKED = auto()
     ARRIVED = auto()
     DRIVE_FAILED = auto()
+    TURNED = auto()
+    TURN_FAILED = auto()
 
 
 class CommandType(Enum):
@@ -64,21 +76,39 @@ class CommandType(Enum):
     CANCEL_EXPLORE = auto()
     DRIVE_TO_TARGET = auto()
     CANCEL_DRIVE = auto()
+    TURN = auto()
+    CANCEL_EVERY_GOAL = auto()
 
 
 @dataclass(frozen=True)
 class Command:
-    """A primitive for the ROS layer to execute. label/map_name carry the
-    payload the executor needs; label->pose resolution happens downstream."""
+    """A primitive for the ROS layer to execute. label/map_name/turn_rad carry
+    the payload the executor needs; label->pose resolution happens downstream.
+    turn_rad is positive to the left."""
 
     type: CommandType
     map_name: str = ""
     label: str = ""
+    turn_rad: float = 0.0
 
 
 EXPLORE_STATES = (State.EXPLORING, State.LOCATING)
 EXPLORE_OUTCOMES = (Outcome.EXPLORED_DONE, Outcome.STOPPED, Outcome.NO_TARGETS_BLOCKED)
 DRIVE_OUTCOMES = (Outcome.ARRIVED, Outcome.DRIVE_FAILED)
+TURN_OUTCOMES = (Outcome.TURNED, Outcome.TURN_FAILED)
+# Which outcomes end which state.
+ENDED_BY = {
+    State.EXPLORING: EXPLORE_OUTCOMES,
+    State.LOCATING: EXPLORE_OUTCOMES,
+    State.GOING_TO_TARGET: DRIVE_OUTCOMES,
+    State.TURNING: TURN_OUTCOMES,
+}
+EXPLORE_STATE = {
+    Intent.EXPLORE_START: State.EXPLORING,
+    Intent.LOCATE_START: State.LOCATING,
+}
+QUARTER_TURN_RAD = math.pi / 2.0
+TURN_RAD = {Intent.TURN_LEFT: QUARTER_TURN_RAD, Intent.TURN_RIGHT: -QUARTER_TURN_RAD}
 
 
 @dataclass
@@ -92,28 +122,21 @@ class MissionFsm:
     def on_intent(
         self, intent: Intent, *, label: str = "", map_name: str = ""
     ) -> list[Command]:
-        if intent in (Intent.EXPLORE_START, Intent.LOCATE_START):
-            return self.begin_explore(intent, map_name)
-        if intent is Intent.GO_TO_TARGET:
-            return self.begin_drive(label)
+        if intent is Intent.STOP:
+            self.state = State.IDLE
+            return [Command(CommandType.CANCEL_EVERY_GOAL)]
         if intent in (Intent.EXPLORE_STOP, Intent.CANCEL):
             return self.abort(intent)
-        return []
-
-    def begin_explore(self, intent: Intent, map_name: str) -> list[Command]:
         if self.state is not State.IDLE:
             return []
-        starting = intent is Intent.EXPLORE_START
-        self.state = State.EXPLORING if starting else State.LOCATING
+        if intent in TURN_RAD:
+            self.state = State.TURNING
+            return [Command(CommandType.TURN, turn_rad=TURN_RAD[intent])]
+        if intent is Intent.GO_TO_TARGET:
+            self.state = State.GOING_TO_TARGET
+            return [Command(CommandType.DRIVE_TO_TARGET, label=label)]
+        self.state = EXPLORE_STATE[intent]
         return [Command(CommandType.START_EXPLORE, map_name=map_name)]
-
-    def begin_drive(self, label: str) -> list[Command]:
-        # IDLE-only for now; concurrent preempt (go while exploring) waits on
-        # T05 label->pose + a preempt policy.
-        if self.state is not State.IDLE:
-            return []
-        self.state = State.GOING_TO_TARGET
-        return [Command(CommandType.DRIVE_TO_TARGET, label=label)]
 
     def abort(self, intent: Intent) -> list[Command]:
         if self.state in EXPLORE_STATES:
@@ -127,8 +150,6 @@ class MissionFsm:
     def on_done(self, outcome: Outcome) -> list[Command]:
         """A running behavior reported a terminal outcome; return to IDLE. No
         follow-up command — the executor already saw the action result."""
-        explore_done = self.state in EXPLORE_STATES and outcome in EXPLORE_OUTCOMES
-        drive_done = self.state is State.GOING_TO_TARGET and outcome in DRIVE_OUTCOMES
-        if explore_done or drive_done:
+        if outcome in ENDED_BY.get(self.state, ()):
             self.state = State.IDLE
         return []
