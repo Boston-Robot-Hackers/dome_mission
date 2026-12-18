@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # test_mission_fsm.py — TF03 T03: pure mission FSM transitions + emitted commands
 # Author: Pito Salas and Claude Code
-# Version: 1
+# Version: 2
 # Created: 2026-11-22
-# Updated: 2026-11-22
+# Updated: 2026-12-17
 # Open Source Under MIT license
 
 import pytest
@@ -57,28 +57,6 @@ def test_explore_start_ignored_when_busy(fsm):
     cmds = fsm.on_intent(Intent.EXPLORE_START)
     assert fsm.state is State.EXPLORING
     assert cmds == []
-
-
-# --- locate behavior (F33 Phase C) -------------------------------------------
-
-
-def test_locate_start_drives_explore_primitive(fsm):
-    cmds = fsm.on_intent(Intent.LOCATE_START, map_name="lab")
-    assert fsm.state is State.LOCATING
-    assert cmds == [Command(CommandType.START_EXPLORE, map_name="lab")]
-
-
-def test_locate_stopped_returns_idle(fsm):
-    fsm.on_intent(Intent.LOCATE_START)
-    fsm.on_done(Outcome.STOPPED)
-    assert fsm.state is State.IDLE
-
-
-def test_locate_cancel_emits_cancel_explore(fsm):
-    fsm.on_intent(Intent.LOCATE_START)
-    cmds = fsm.on_intent(Intent.CANCEL)
-    assert fsm.state is State.IDLE
-    assert cmds == [Command(CommandType.CANCEL_EXPLORE)]
 
 
 # --- go-to-target behavior ---------------------------------------------------

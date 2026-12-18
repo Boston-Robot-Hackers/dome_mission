@@ -9,7 +9,7 @@ mission FSM that composes dome_nav primitives (`ExploreArea` action) and Nav2
 Pure/ROS split (dome_nav L0/L1 convention):
 
 - **`mission_fsm.py`** — pure, ROS-free FSM. States `IDLE / EXPLORING /
-  LOCATING / GOING_TO_TARGET / TURNING`; intent + behavior-completion driven; emits
+  GOING_TO_TARGET / TURNING`; intent + behavior-completion driven; emits
   primitive `Command`s.
 
 - **`query_replies.py`** and **`query_handlers.py`** — the spoken answers to

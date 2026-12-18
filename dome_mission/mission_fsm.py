@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # mission_fsm.py — pure ROS-free mission-sequencing FSM
 # Author: Pito Salas and Claude Code
-# Version: 2
+# Version: 3
 # Created: 2026-11-22
 # Updated: 2026-12-17
 # Open Source Under MIT license
@@ -15,10 +15,6 @@ module knows nothing about ROS, actions, or label->pose resolution.
 
 Behaviors:
   - explore:        IDLE -> EXPLORING -> IDLE (done on no-frontiers / stop)
-  - locate targets: IDLE -> LOCATING -> IDLE (explore while semantic ingest
-                    runs; F33 Phase C — ingest is always-on and external, so
-                    LOCATING drives the same explore primitive, differing only
-                    in mission intent/telemetry)
   - go to target:   IDLE -> GOING_TO_TARGET -> IDLE (drive to a resolved target)
   - turn:           IDLE -> TURNING -> IDLE (a quarter turn, in place)
 
@@ -42,7 +38,6 @@ from enum import Enum, auto
 class State(Enum):
     IDLE = auto()
     EXPLORING = auto()
-    LOCATING = auto()
     GOING_TO_TARGET = auto()
     TURNING = auto()
 
@@ -50,7 +45,6 @@ class State(Enum):
 class Intent(Enum):
     EXPLORE_START = auto()
     EXPLORE_STOP = auto()
-    LOCATE_START = auto()
     GO_TO_TARGET = auto()
     CANCEL = auto()
     STOP = auto()
@@ -92,20 +86,14 @@ class Command:
     turn_rad: float = 0.0
 
 
-EXPLORE_STATES = (State.EXPLORING, State.LOCATING)
 EXPLORE_OUTCOMES = (Outcome.EXPLORED_DONE, Outcome.STOPPED, Outcome.NO_TARGETS_BLOCKED)
 DRIVE_OUTCOMES = (Outcome.ARRIVED, Outcome.DRIVE_FAILED)
 TURN_OUTCOMES = (Outcome.TURNED, Outcome.TURN_FAILED)
 # Which outcomes end which state.
 ENDED_BY = {
     State.EXPLORING: EXPLORE_OUTCOMES,
-    State.LOCATING: EXPLORE_OUTCOMES,
     State.GOING_TO_TARGET: DRIVE_OUTCOMES,
     State.TURNING: TURN_OUTCOMES,
-}
-EXPLORE_STATE = {
-    Intent.EXPLORE_START: State.EXPLORING,
-    Intent.LOCATE_START: State.LOCATING,
 }
 QUARTER_TURN_RAD = math.pi / 2.0
 TURN_RAD = {Intent.TURN_LEFT: QUARTER_TURN_RAD, Intent.TURN_RIGHT: -QUARTER_TURN_RAD}
@@ -135,11 +123,11 @@ class MissionFsm:
         if intent is Intent.GO_TO_TARGET:
             self.state = State.GOING_TO_TARGET
             return [Command(CommandType.DRIVE_TO_TARGET, label=label)]
-        self.state = EXPLORE_STATE[intent]
+        self.state = State.EXPLORING
         return [Command(CommandType.START_EXPLORE, map_name=map_name)]
 
     def abort(self, intent: Intent) -> list[Command]:
-        if self.state in EXPLORE_STATES:
+        if self.state is State.EXPLORING:
             self.state = State.IDLE
             return [Command(CommandType.CANCEL_EXPLORE)]
         if intent is Intent.CANCEL and self.state is State.GOING_TO_TARGET:

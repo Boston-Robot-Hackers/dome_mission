@@ -1,281 +1,243 @@
 ---
-version: "2.0"
-generated: "2026-11-22"
+version: "3.0"
+generated: "2026-12-17"
+covers:
+  - dome_mission/mission_node.py
 ---
 
-# mission_node — The ROS Seam
+# The mission node
 
-## What this module does
+## What it does
 
-`mission_node.py` is the **imperative shell** around the three pure modules.
-It is the only file in the package's runtime path that imports `rclpy`.
+`mission_node` is the only subscriber to `/intent`. It turns each request into
+either a spoken answer or a change in what the robot is doing, and it is the
+only part of the package that sends goals.
 
-Its job, in one sentence: **translate ROS traffic into FSM events, and FSM
-commands into ROS action calls.** Everything that requires judgment — which
-state to be in, which chair to pick — is delegated.
+It holds no rules of its own. Which request is allowed when is `MissionFsm`'s
+business; which chair is meant is `SemanticTargetStore`'s; what to say is
+`query_replies`'. The node is the seam where those plain functions meet ROS:
+messages in, action goals out.
 
-## The node's interfaces
+## What it talks to
 
-```mermaid
-flowchart LR
-    subgraph In
-        I["/intent<br/>std_msgs/String (JSON)"]
-        S["/semantic/targets<br/>SemanticTargetArray"]
-        A["/amcl_pose<br/>PoseWithCovarianceStamped"]
-    end
-    subgraph mission_node
-        P[intent_parser] --> F[MissionFsm]
-        ST[SemanticTargetStore]
-        X[execute]
-        F --> X
-    end
-    subgraph Out
-        E["explore_area<br/>ExploreArea action (dome_nav)"]
-        N["navigate_to_pose<br/>NavigateToPose action (Nav2)"]
-        M["/mission/state<br/>String, transient-local"]
-    end
-    I --> P
-    S --> ST
-    A --> X
-    X --> E
-    X --> N
-    F --> M
-```
+| Direction | Name | Type | For |
+|---|---|---|---|
+| in | `/intent` | `dome_mission_msgs/Intent` | every request |
+| in | `/semantic/targets` | `SemanticTargetArray` | the targets a drive can go to |
+| in | TF, `map` to `base_footprint` | | where the robot is |
+| out | `explore_area` | `ExploreArea` action | exploring (dome_nav) |
+| out | `navigate_to_pose` | `NavigateToPose` action | driving to a target (Nav2) |
+| out | `spin` | `Spin` action | turning (Nav2) |
+| out | four `.../_action/cancel_goal` services | `CancelGoal` | the stop |
+| out | `/announcement` | `Announcement` | anything said aloud |
+| out | `/mission/state` | `String` | the state's name, for watchers |
 
-- **Three subscriptions:** intents, the semantic map, the robot's pose.
-- **Two action clients:** dome_nav's explorer, Nav2's navigator.
-- **One publisher:** the FSM's current state, for `dome_control`.
+The subscriptions and the service call behind the spoken answers belong to
+`QueryHandlers`, which the node builds and owns.
 
-## Construction
+## Sorting a request
 
 ```python
-self.fsm = MissionFsm()
-self.store = SemanticTargetStore()
-self.robot_xy = None
-self.drive_goal_handle = None
-self.explore_goal_handle = None
-```
-
-The node's *mutable state* is just these five fields. Two of them are the pure
-objects; `robot_xy` is the last known pose; the two goal handles track which
-action goal (if any) is in flight, so it can be cancelled.
-
-### Transient-local state publishing
-
-```python
-state_qos = QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
-self.state_pub = self.create_publisher(String, "/mission/state", state_qos)
+# In:  msg   one Intent: .name is one of the message's constants, .source says
+#            who asked, .label and .map_name are the slots
+# Out: nothing; the request is answered, carried out, or logged and dropped
+answer = self.queries.handlers.get(msg.name)
+if answer is not None:
+    self.get_logger().info(f"intent {msg.name} from {msg.source}")
+    answer()
+    return
+intent = MISSION_INTENTS.get(msg.name)
+if intent is None:
+    self.get_logger().warning(f"Unknown intent {msg.name!r} from {msg.source}")
+    return
+commands = self.fsm.on_intent(intent, label=msg.label, map_name=msg.map_name)
+...
 self.publish_mission_state()
+for command in commands:
+    self.execute(command)
 ```
 
-**`TRANSIENT_LOCAL` durability** is ROS 2's "latched topic": the publisher keeps
-the last `depth` messages and replays them to any subscriber that joins later.
-With `depth=1`, a `dome_control` CLI started an hour after boot still
-immediately learns the current mission state, without waiting for a
-transition. The subscriber must also request transient-local for this to work.
+Questions are tried first and never reach the state machine, so asking for the
+status in the middle of a drive disturbs nothing. A name in neither table is
+logged and dropped: the message type lets any string through, and an unknown one
+is the sender's mistake, not something to guess at.
 
-## Intent handling
+Both slots are handed to the state machine whatever the intent. It reads the one
+the intent uses and ignores the other.
 
-```python
-def on_intent(self, msg: String):
-    parsed = parse_intent(msg.data)
-    if parsed is None:
-        self.get_logger().warning(f"Malformed or unknown intent: {msg.data!r}")
-        return
-    commands = self.fsm.on_intent(
-        parsed.intent, label=parsed.label, map_name=parsed.map_name
-    )
-    ...
-    self.publish_mission_state()
-    for command in commands:
-        self.execute(command)
-```
+## One thread, and nothing waits
 
-The flow is **parse → step the FSM → publish state → execute commands**. The
-`!r` in the warning prints the payload with quotes and escapes, so an empty or
-whitespace-only message is visible in the log.
+The node runs under a plain `rclpy.spin`: one thread, one callback at a time.
+That makes the code easy to reason about, since no two handlers ever run
+together, and it imposes one discipline: **no handler may wait for anything**.
+A handler that blocked for a reply would hold the only thread, and a "stop"
+arriving meanwhile would sit in the queue.
 
-### Dispatching commands
-
-```python
-def execute(self, command: Command):
-    handlers = {
-        CommandType.DRIVE_TO_TARGET: lambda: self.drive_to_label(command.label),
-        CommandType.CANCEL_DRIVE: self.cancel_drive,
-        CommandType.START_EXPLORE: lambda: self.start_explore(command.map_name),
-        CommandType.CANCEL_EXPLORE: self.cancel_explore,
-    }
-    handlers[command.type]()
-```
-
-A **dispatch table** keyed by `CommandType`. The lambdas adapt handlers that need
-a payload field to the uniform zero-argument call. Because the table is
-exhaustive over `CommandType`, an unknown type is a `KeyError` — a loud failure,
-which is the right outcome for a programming error.
-
-## Ingesting the semantic map
-
-```python
-for target in msg.targets:
-    if target.schema_version != EXPECTED_SCHEMA_VERSION:
-        dropped += 1
-        continue
-    yaw_rad = yaw_from_quaternion(
-        target.pose.orientation.z, target.pose.orientation.w
-    )
-    kept.append(TargetPose(...))
-```
-
-This is the **validation boundary** for semantic data:
-
-- **Schema gating.** Each target carries a `schema_version`. Targets from a
-  newer or older producer are dropped *and counted*, and one warning summarizes
-  the count — reported, not silently ignored.
-- **Conversion.** ROS `Pose` → pure `TargetPose`, quaternion → yaw. Past here,
-  the resolver never sees a ROS type.
-
-The store is then replaced wholesale with the kept list.
-
-## Actions: the asynchronous part
-
-Both behaviors use the same **three-stage action client pattern**:
+So every piece of work has the same shape:
 
 ```mermaid
 sequenceDiagram
-    participant FSM
-    participant Node as mission_node
-    participant Srv as Action server
-    Node->>Srv: send_goal_async(goal)
-    Srv-->>Node: goal response (accepted / rejected)
-    alt rejected
-        Node->>FSM: on_done(failure)
-    else accepted
-        Node->>Node: store goal handle
-        Node->>Srv: get_result_async()
-        Srv-->>Node: result
-        Node->>Node: clear goal handle
-        Node->>FSM: on_done(outcome)
-    end
+    participant I as /intent
+    participant N as mission_node
+    participant F as MissionFsm
+    participant S as action server
+    I->>N: Intent
+    N->>F: on_intent
+    F-->>N: commands
+    N->>S: send goal (returns at once)
+    Note over N: free to hear the next intent
+    S-->>N: accepted, later the result
+    N->>F: on_done(outcome)
+    N->>N: publish /mission/state
 ```
 
-No stage blocks the executor: each one registers a **done-callback** on a future
-and returns. That's essential in a single-threaded `rclpy.spin` — a blocking
-wait inside a callback would stall every other subscription.
+The same rule decides how a missing server is handled. Each start checks
+`server_is_ready()`, which answers from what the node already knows, in place of
+waiting for the server to appear. A missing server is an immediate failure.
 
-### Explore
+## Goals that may be given up
+
+A goal is sent, accepted and finished in three separate messages, and a stop may
+come between any two. Each action client is wrapped in a `SingleGoal` from
+`dome_common`, which holds at most one wanted goal and makes two promises the
+node relies on. I have read its interface but not re-checked its internals here:
+
+- A goal given up before the server accepted it is cancelled when the
+  acceptance arrives.
+- Once a goal is given up, neither its rejection nor its result is reported.
+
+The second promise is why the node's result handlers need no "is this still the
+current goal?" test. A result that arrives is, by construction, the result of
+the goal still wanted.
+
+Starting work is then three near-identical functions. The turn is the shortest:
 
 ```python
-def start_explore(self, map_name: str):
-    if not self.explore_client.server_is_ready():
-        self.get_logger().error("ExploreArea server unavailable")
-        self.fsm.on_done(Outcome.STOPPED)
-        return
-    goal = ExploreArea.Goal()
-    goal.map_name = map_name
-    send_future = self.explore_client.send_goal_async(goal)
-    send_future.add_done_callback(self.on_explore_response)
+# In:  turn_rad   how far to turn in place, in radians; positive is to the left
+# Out: nothing; a Spin goal is on its way, or the turn has been refused aloud
+if not self.spin_client.server_is_ready():
+    self.get_logger().warning("Spin server unavailable; turn refused")
+    self.announce(TURN_REFUSED_TEXT)
+    self.finish(Outcome.TURN_FAILED)
+    return
+goal = Spin.Goal()
+goal.target_yaw = turn_rad
+goal.time_allowance.sec = TURN_TIME_ALLOWANCE_S
+self.turn_goal.send(
+    goal,
+    functools.partial(self.on_rejected, Outcome.TURN_FAILED),
+    functools.partial(self.on_nav2_result, Outcome.TURNED, Outcome.TURN_FAILED),
+)
 ```
 
-`server_is_ready()` is a **non-blocking** check. If dome_nav isn't up, the
-behavior fails immediately and the FSM returns to IDLE.
+Each start names its two endings as outcomes, bound into shared handlers with
+`functools.partial`. `on_nav2_result` reports the good outcome only for
+`STATUS_SUCCEEDED`; aborted and cancelled are both the bad one. A turn is given
+15 seconds (`TURN_TIME_ALLOWANCE_S`), after which Nav2 gives it up.
 
-The result is mapped back into the FSM's vocabulary with a table:
+**Only the turn speaks when it cannot start.** A drive or an exploration with no
+server logs an error and fails back to `IDLE` in silence.
+
+`finish` is the single way work ends. It tells the state machine the outcome and
+publishes the state, so `/mission/state` cannot be left saying `EXPLORING` after
+the exploration is over.
+
+## The stop
+
+The state machine answers `STOP` with one command, `CANCEL_EVERY_GOAL`:
 
 ```python
-EXPLORE_OUTCOMES = {
-    ExploreArea.Result.EXPLORED_DONE: Outcome.EXPLORED_DONE,
-    ExploreArea.Result.STOPPED: Outcome.STOPPED,
-    ExploreArea.Result.NO_TARGETS_BLOCKED: Outcome.NO_TARGETS_BLOCKED,
-}
-...
-outcome = EXPLORE_OUTCOMES.get(future.result().result.outcome, Outcome.STOPPED)
+def cancel_every_goal(self):
+    """Give up this node's goals, then cancel every goal on each action server."""
+    for goal in (self.explore_goal, self.drive_goal, self.turn_goal):
+        goal.cancel()
+    for canceller in self.cancellers:
+        if canceller.service_is_ready():
+            canceller.call_async(CancelGoal.Request())
 ```
 
-### Drive to a label
+It works in two steps because there are two kinds of goal.
+
+**The node's own goals** are given up through their `SingleGoal`. That cancels
+them and also silences their results, which matters: the state is already `IDLE`
+and a late "stopped" should change nothing.
+
+**Everyone else's goals** are out of the node's reach as handles, but every ROS
+action server offers a cancel service, and a request left empty (a zero goal ID
+and a zero time) asks it to cancel all of its goals. That is how the action
+interface defines an empty request; I have not tested it against each server.
+The node keeps a client for that service on four actions:
 
 ```python
-def drive_to_label(self, label: str):
-    target = self.store.resolve(label, self.robot_xy)
-    if target is None:
-        self.get_logger().warning(f"No confirmed target for label {label!r}")
-        self.fsm.on_done(Outcome.DRIVE_FAILED)
-        return
-    if not self.nav_client.wait_for_server(timeout_sec=1.0):
-        ...
+# A stop cancels every goal on these, the explorer first so that it sends no new one.
+STOPPED_ACTIONS = ("explore_area", "navigate_to_pose", "navigate_through_poses", "spin")
 ```
 
-Resolution happens **at execution time**, using whatever targets and pose the
-node has right now. An unknown label fails the behavior cleanly, so the FSM
-doesn't sit in `GOING_TO_TARGET` forever.
+The order is deliberate. The explorer sends Nav2 a new goal whenever one ends,
+so cancelling Nav2 first would only prompt the next goal.
 
-Drive success is judged on the action's **goal status**, not a result field:
-`STATUS_SUCCEEDED` → `ARRIVED`, anything else (aborted, canceled) →
-`DRIVE_FAILED`.
+The request is sent **once** and its answer is not read. A server that is not
+running is skipped. The stop cancels goals and does nothing else: it publishes no
+zero velocity and does not hold the robot stopped afterwards.
 
-### Building the Nav2 goal
+## Where the robot is
+
+A drive goes to the nearest matching target, which needs the robot's position:
 
 ```python
-pose.header.frame_id = "map"
-pose.header.stamp = self.get_clock().now().to_msg()
-pose.pose.orientation.z = math.sin(target.yaw_rad / 2.0)
-pose.pose.orientation.w = math.cos(target.yaw_rad / 2.0)
+def robot_xy(self) -> tuple[float, float] | None:
+    """Where the robot is on the map, or None while TF has no answer."""
+    try:
+        pose = self.tf_buffer.lookup_transform(
+            "map", "base_footprint", rclpy.time.Time()
+        )
+    except TransformException as error:
+        self.get_logger().warning(f"No pose on the map yet: {error}")
+        return None
+    return (pose.transform.translation.x, pose.transform.translation.y)
 ```
 
-This is the inverse of `yaw_from_quaternion`: yaw θ → `(0, 0, sin θ/2, cos θ/2)`.
-The goal is stamped "now" in the `map` frame, the same frame the targets and
-`/amcl_pose` are in.
+TF is used because it answers whichever node is localizing the robot, a mapper
+or a localizer on a saved map. A topic published by one of them would be silent
+under the other. `rclpy.time.Time()` asks for the latest transform, and the
+lookup is made when the drive is asked for, so the position is as fresh as TF
+is.
 
-### Cancelling
+With no transform yet, the function returns `None` and the resolver takes the
+first match. The warning in the log is the only sign that "nearest" was not
+applied.
 
-```python
-def cancel_explore(self):
-    if self.explore_goal_handle is not None:
-        self.explore_goal_handle.cancel_goal_async()
-        self.explore_goal_handle = None
-```
+## The targets
 
-The FSM has *already* moved to IDLE when this runs. The server's eventual
-`STOPPED` / canceled result still arrives, still calls `on_done`, and the FSM
-ignores it because the state no longer matches (chapter 01's family check).
+Each `/semantic/targets` message replaces the store's contents. On the way in,
+the node drops any target whose `schema_version` is not 1, and logs how many it
+dropped. A target written to a different schema may mean something else by its
+fields, and driving to a misread pose is worse than not knowing the target.
 
-## Clean shutdown
+## The state, for late listeners
 
-```python
-try:
-    rclpy.spin(node)
-except (KeyboardInterrupt, ExternalShutdownException):
-    pass  # Ctrl-C or the launcher's SIGTERM: a normal stop
-finally:
-    node.destroy_node()
-    rclpy.try_shutdown()
-```
+`/mission/state` carries the state's name as a string, published with
+*transient-local* durability and a depth of 1: the last value is kept and
+handed to any subscriber that joins later. A page opened in the middle of a run
+shows the current state at once, without waiting for the next change. The node
+also publishes once at start-up, so there is always a value to hand over.
 
-- **`ExternalShutdownException`** is what `rclpy.spin` raises when the context is
-  shut down by a signal — the path a launcher's SIGTERM takes. Treating it like
-  Ctrl-C stops a traceback from appearing on every normal launch teardown.
-- **`try_shutdown`** (not `shutdown`) is idempotent: the signal handler may have
-  already shut the context down.
+## Observations
 
-## Observations and possible improvements
-
-1. **`/mission/state` goes stale after a behavior ends.** State is published only
-   at startup and in `on_intent`. Every `fsm.on_done(...)` — explore finished,
-   drive arrived, goal rejected, unknown label — moves the FSM to IDLE without
-   republishing. Even within `on_intent`, the state is published *before*
-   `execute`, so a synchronous failure (no server, unknown label) leaves
-   subscribers seeing `GOING_TO_TARGET` / `EXPLORING`. A single wrapper that
-   calls `fsm.on_done` and then publishes would fix all of them.
-2. **A late result can clobber a newer goal.** Cancel an explore and immediately
-   start another: if the *old* goal's result arrives after the new goal is
-   accepted, `on_explore_result` clears `explore_goal_handle` (now the new
-   one's) and calls `on_done(STOPPED)` while the state is `EXPLORING` again —
-   dropping the FSM to IDLE while the new explore keeps running. The same
-   applies to drives. Binding each result callback to its own handle (and
-   ignoring results for handles that aren't current) closes this.
-3. **Unknown explore outcome → silent `STOPPED`.** The `.get(..., Outcome.STOPPED)`
-   default hides a contract mismatch with dome_nav; it should warn, or fail.
-4. **Inconsistent server checks.** Explore uses non-blocking `server_is_ready()`;
-   drive uses `wait_for_server(timeout_sec=1.0)`, which blocks the
-   single-threaded executor for up to a second inside a subscription callback.
-5. **`robot_xy` never expires.** A pose from minutes ago is used as if current;
-   storing the stamp would allow a staleness check.
+- **The stop is sent once and unconfirmed.** If the explorer sends Nav2 a goal
+  in the instant between the two cancels, that goal survives. Reading the
+  cancel answers, or repeating the request for a second, would close the gap.
+- **A drive or exploration that cannot start says nothing aloud**, unlike a
+  turn. The person who asked hears silence. One refusal sentence per kind of
+  work would make the three consistent.
+- **An unknown exploration outcome is read as `STOPPED`.** The lookup's default
+  hides a disagreement with dome_nav about the result codes; it should at least
+  be logged.
+- **`execute` builds its table of six lambdas on every call.** A method per
+  command type, looked up by name, would say the same with less.
+- **The node is at the size where it should split.** The goal-sending code
+  (start, reject, result for three actions) is a unit that could move out, as
+  the questions already have.
+- **A wrong-schema target is dropped one by one.** If the whole array is on a
+  newer schema, the store empties and every drive fails with "no target"; a
+  single clear error would explain it better.

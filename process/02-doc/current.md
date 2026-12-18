@@ -13,6 +13,9 @@
   dome2's TF23.11). A turn has not yet been made on the robot.
 - **Tests no longer reach the live graph:** `test/conftest.py` turns ROS discovery
   off, after a test run sent a running explorer a goal on 2026-12-17.
+- **Literate docs rewritten from the source** (2026-12-17). `LOCATE_START` and the
+  `LOCATING` state are removed (user): nothing could ask for them.
+  `tools/nav_intent_check.py` is deleted; it needed `/amcl_pose`.
 - **I02 (pose from `/amcl_pose`) should be fixed** by the pose from TF; check it on
   the robot, then close.
 - Also open, neither approved: **F07** (go-to approach pose), and the plan to merge

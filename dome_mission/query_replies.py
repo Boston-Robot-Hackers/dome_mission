@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # query_replies.py — pure: what the robot says in answer to a question
 # Author: Pito Salas and Claude Code
-# Version: 1
+# Version: 2
 # Created: 2026-12-17
 # Updated: 2026-12-17
 # Open Source Under MIT license
@@ -27,7 +27,6 @@ SCENE_UNAVAILABLE_TEXT = "I can't describe the scene right now."
 ACTIVITY = {
     State.IDLE: "idle",
     State.EXPLORING: "exploring",
-    State.LOCATING: "looking for targets",
     State.GOING_TO_TARGET: "driving to a target",
     State.TURNING: "turning",
 }

@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # label_resolver.py — pure semantic-target store + label->pose resolution
 # Author: Pito Salas and Claude Code
-# Version: 1
+# Version: 2
 # Created: 2026-11-22
-# Updated: 2026-11-22
+# Updated: 2026-12-17
 # Open Source Under MIT license
 
-"""Pure label->pose resolution for the go-to-target behavior (F03 / TF03 T05).
+"""Pure label->pose resolution for the go-to-target behavior.
 
-Holds the latest confirmed semantic targets (already converted from the typed
-`SemanticTargetArray` msg at the ROS boundary — this module stays framework-free)
-and resolves a label to a single goal pose. When a label has several confirmed
-targets, the one nearest the robot wins; with no robot pose available it falls
-back to the first match rather than blocking navigation. This is the typed
-successor to nav_manager's `find_nearest_confirmed`, now carrying yaw.
+Holds the latest confirmed semantic targets and resolves a label to a single goal
+pose. The node converts each typed `SemanticTargetArray` message to `TargetPose`
+values before this module sees them, so it stays framework-free.
+
+When a label has several confirmed targets, the one nearest the robot wins. With
+no robot pose available it takes the first match, so that the drive can still be
+tried.
 
 `schema_version` gating and quaternion->yaw conversion happen at the node
 boundary; this store trusts the `TargetPose` values it is given.

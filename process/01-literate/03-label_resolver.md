@@ -1,24 +1,28 @@
 ---
-version: "2.0"
-generated: "2026-11-22"
+version: "3.0"
+generated: "2026-12-17"
+covers:
+  - dome_mission/label_resolver.py
 ---
 
-# label_resolver — Turning "chair" Into a Pose
+# From a label to a pose
 
-## What this module does
+## The problem
 
-When someone says "go to the chair," the FSM emits `DRIVE_TO_TARGET(label="chair")`.
-Somebody has to answer *which* chair, and *where*. That's `label_resolver.py`.
+"Go to the chair" names a kind of thing, and Nav2 needs a pose. The semantic
+map supplies confirmed targets, each with a label and a pose on the map. There
+may be no chair, one, or several. `label_resolver.py` answers **which one**.
 
-It holds the **latest snapshot of confirmed semantic targets** (published by
-`dome_semantic`) and, given a label and the robot's position, picks a single
-goal pose. It is pure Python — the ROS-message conversion happens in the node.
+It is ROS-free. The node converts each incoming message to a `TargetPose`
+before this module sees it, so the rule can be tested with plain values.
 
-## The data: `TargetPose`
+## The data
 
 ```python
 @dataclass(frozen=True)
 class TargetPose:
+    """One confirmed target, map frame. x_m/y_m in meters, yaw_rad in radians."""
+
     label: str
     target_id: str
     x_m: float
@@ -26,105 +30,65 @@ class TargetPose:
     yaw_rad: float
 ```
 
-This is a deliberate **projection** of the richer `SemanticTarget` message down
-to exactly what navigation needs:
+`SemanticTargetStore` holds a list of these. **Each update replaces the whole
+list**: the semantic map publishes its complete set every time, so there is
+nothing to merge and a target that has disappeared from the map disappears
+here too.
 
-- **2-D position** in the `map` frame (`x_m`, `y_m`) — the robot drives on a
-  plane, so `z` is dropped.
-- **A single yaw angle** instead of a quaternion — easier to reason about and to
-  test.
-- **Units in the names**, so nobody wonders whether `x` is meters or cells.
+## The rule
 
-Being `frozen` makes each target an immutable value: the store can hand them out
-without worrying about callers mutating them.
+```python
+# In:  label      the label asked for; matched exactly
+#      robot_xy   the robot's position on the map in meters, or None when unknown
+# Out: the matching target nearest the robot; the first match when robot_xy is
+#      None; None when no target has this label
+matches = [target for target in self.targets if target.label == label]
+if not matches:
+    return None
+if robot_xy is None:
+    return matches[0]
+robot_x, robot_y = robot_xy
 
-## Quaternions in one dimension
+def distance(target: TargetPose) -> float:
+    return math.hypot(target.x_m - robot_x, target.y_m - robot_y)
+
+return min(matches, key=distance)
+```
+
+**Nearest wins.** With two chairs on the map, the robot goes to the closer one,
+measured in a straight line. That is not always the shorter drive, since a wall
+may lie between, but it is cheap, needs no planner, and is what a person
+standing beside the robot would expect.
+
+**No pose is not a refusal.** Early in a run the robot may not yet know where it
+is on the map. The resolver then takes the first match so that the drive can
+still be tried. The two "nothing" cases stay distinct: `None` back means *no
+such label*, never *no pose*.
+
+## Yaw
+
+A target's heading arrives as a quaternion and leaves, in the drive goal, as a
+quaternion again. In between it is one number:
 
 ```python
 def yaw_from_quaternion(z: float, w: float) -> float:
+    ...
     return 2.0 * math.atan2(z, w)
 ```
 
-A rotation by angle θ about the z-axis has the quaternion
-`(x, y, z, w) = (0, 0, sin(θ/2), cos(θ/2))`. So the angle is recoverable as
-`θ = 2·atan2(z, w)`.
+This reads only `z` and `w`, which is the whole of a rotation about the
+vertical axis. It is the inverse of the encoding the node uses when it builds
+the goal (`z = sin(yaw/2)`, `w = cos(yaw/2)`), so a target's heading survives
+the round trip. A target tilted out of the plane would be read wrongly; targets
+on a floor map are not.
 
-- This is **only valid for pure-yaw rotations** (`x = y = 0`) — true for a
-  ground robot's targets.
-- It's the exact inverse of what `mission_node.goal_pose` does when building
-  the Nav2 goal, so a target round-trips cleanly.
-- `atan2` (not `atan`) keeps the correct quadrant and handles `w = 0`.
+## Observations
 
-The general formula (used in `tools/nav_intent_check.py`) includes `x` and `y`
-terms; with `x = y = 0` it reduces to this one.
-
-## The store
-
-```python
-@dataclass
-class SemanticTargetStore:
-    targets: list[TargetPose] = field(default_factory=list)
-
-    def update(self, targets: list[TargetPose]):
-        self.targets = list(targets)
-```
-
-`update` **replaces** the whole list rather than merging. That matches the
-upstream contract: each `SemanticTargetArray` is a *complete snapshot* of the
-semantic map, not a delta. The `list(...)` copy decouples the store from the
-caller's list.
-
-`field(default_factory=list)` is the standard dataclass idiom for a mutable
-default — a bare `= []` would be shared between instances.
-
-## Resolution: nearest match
-
-```python
-def resolve(self, label, robot_xy):
-    matches = [target for target in self.targets if target.label == label]
-    if not matches:
-        return None
-    if robot_xy is None:
-        return matches[0]
-    robot_x, robot_y = robot_xy
-
-    def distance(target):
-        return math.hypot(target.x_m - robot_x, target.y_m - robot_y)
-
-    return min(matches, key=distance)
-```
-
-```mermaid
-flowchart TD
-    A[label, robot_xy] --> B[filter targets by label]
-    B --> C{any matches?}
-    C -- no --> N[None: caller fails the drive]
-    C -- yes --> D{robot_xy known?}
-    D -- no --> F[first match]
-    D -- yes --> G[min by Euclidean distance]
-```
-
-A few things worth noticing:
-
-- **Linear scan, O(n).** The semantic map holds tens of targets, not millions,
-  so a spatial index (k-d tree) would be pure overhead.
-- **`math.hypot`** is the numerically careful way to compute √(dx² + dy²).
-- **Straight-line distance, not path distance.** The "nearest" chair may be
-  behind a wall. Nav2 will still get there, just maybe not to the closest one
-  by travel.
-- **No pose → first match.** Navigation proceeds rather than blocking. Today
-  that path is the *common* one in sim, because the explore stack has no AMCL
-  (issue **I02**).
-
-## Observations and possible improvements
-
-1. **The no-pose fallback is a silent default.** Picking `matches[0]` when the
-   robot's position is unknown is arbitrary and unlogged; the caller can't tell
-   it happened. At minimum the node should log it.
-2. **Exact, case-sensitive label match.** `"Chair"` won't find `"chair"`.
-   Normalizing at the ingest boundary would be cheap.
-3. **Path cost would beat Euclidean distance** if there are many candidates —
-   Nav2's `ComputePathToPose` could rank them, at the price of a service call
-   per candidate.
-4. **`target_id` is carried but unused** here. It would be useful in the
-   "Driving to …" log line, to say *which* chair was chosen.
+- **The goal is the target's own pose.** The robot is sent onto the object, and
+  Nav2 stops where the costmap lets it. A pose a short way in front of the
+  target, facing it, would end the drive somewhere useful.
+- **Labels match exactly.** "Chair" or "chairs" finds nothing. Normalising case
+  at the store would cost one line.
+- **Straight-line distance ignores walls.** Asking the planner for the path
+  length to each candidate would choose better when there are several, at the
+  cost of a round trip per candidate.
