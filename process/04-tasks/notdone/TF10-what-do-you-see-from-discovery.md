@@ -12,7 +12,7 @@
 | TF10.3 | Both intents answer from `/semantic/discovered` | done 2026-12-29 |
 | TF10.4 | Spec | done 2026-12-29 |
 | TF10.5 | Tests | done 2026-12-29 |
-| TF10.6 | Demo on the robot | not done: needs the robot |
+| TF10.6 | Demo on the robot | done (2026-12-29): asked during `dm discover` run `disc4`; the user reports it worked. The sentences heard were not recorded |
 
 ## TF10.0 — Settle D37 to D39 and the sentences with the user
 
