@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # mission_node.py — ROS node: owns /intent, drives the mission FSM
 # Author: Pito Salas and Claude Code
-# Version: 3
+# Version: 4
 # Created: 2026-11-22
-# Updated: 2026-12-17
+# Updated: 2026-12-29
 # Open Source Under MIT license
 
 """Mission-sequencing node: the one handler of `/intent`.
@@ -27,6 +27,8 @@ Design:
   refused aloud and a drive or an exploration fails back to IDLE.
 - **A drive goes to the target nearest the robot**, whose pose is read from TF
   (`map` to `base_footprint`). With no pose yet, it goes to the first match.
+- **"What do you see" uses the same pose**, to pick the discovered objects that
+  are in front of the robot (`query_replies`).
 - **`/mission/state` follows every change**, including the end of the work.
 """
 
@@ -63,7 +65,7 @@ from dome_mission.mission_fsm import (
     Outcome,
 )
 from dome_mission.query_handlers import QueryHandlers
-from dome_mission.query_replies import TURN_REFUSED_TEXT
+from dome_mission.query_replies import TURN_REFUSED_TEXT, RobotPose
 
 EXPECTED_SCHEMA_VERSION = 1
 SEMANTIC_TARGETS_TOPIC = "/semantic/targets"
@@ -195,7 +197,7 @@ class MissionNode(Node):
             )
         self.store.update(kept)
 
-    def robot_xy(self) -> tuple[float, float] | None:
+    def robot_pose(self) -> RobotPose | None:
         """Where the robot is on the map, or None while TF has no answer."""
         try:
             pose = self.tf_buffer.lookup_transform(
@@ -204,7 +206,8 @@ class MissionNode(Node):
         except TransformException as error:
             self.get_logger().warning(f"No pose on the map yet: {error}")
             return None
-        return (pose.transform.translation.x, pose.transform.translation.y)
+        position, turn = pose.transform.translation, pose.transform.rotation
+        return RobotPose(position.x, position.y, yaw_from_quaternion(turn.z, turn.w))
 
     def execute(self, command: Command):
         handlers = {
@@ -251,7 +254,9 @@ class MissionNode(Node):
         self.finish(EXPLORE_OUTCOMES.get(response.result.outcome, Outcome.STOPPED))
 
     def drive_to_label(self, label: str):
-        target = self.store.resolve(label, self.robot_xy())
+        pose = self.robot_pose()
+        robot_xy = None if pose is None else (pose.x_m, pose.y_m)
+        target = self.store.resolve(label, robot_xy)
         if target is None:
             self.get_logger().warning(f"No confirmed target for label {label!r}")
             self.finish(Outcome.DRIVE_FAILED)

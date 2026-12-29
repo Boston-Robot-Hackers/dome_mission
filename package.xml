@@ -22,9 +22,7 @@
   <depend>dome_mission_msgs</depend>
   <depend>dome_telemetry_msgs</depend>
   <depend>dome_voice_msgs</depend>
-  <depend>std_srvs</depend>
   <depend>tf2_ros</depend>
-  <depend>vision_msgs</depend>
 
   <exec_depend>better_launch</exec_depend>
   <exec_depend>dome_nav</exec_depend>

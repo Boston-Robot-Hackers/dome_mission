@@ -1,6 +1,6 @@
 # F10 — Answer "what do you see" from label-free discovery
 
-**Status: DRAFT, not approved.**
+**Status: approved by the user, 2026-12-29 (D17). Built; the demo is owed.**
 
 **Priority**: not set (the user's call)
 
@@ -10,9 +10,9 @@
 
 **Tasks File Created:** yes
 
-**Tests Written:** no
+**Tests Written:** yes
 
-**Test Passing:** no
+**Test Passing:** yes
 
 **Description**: The spoken answer to "what do you see" must come from the
 objects label-free discovery holds, in place of the fixed-class can/cup
@@ -77,6 +77,12 @@ promoted, dropped, wall, unknown), `object_id`, `center`, `size_m`,
 - **Discovery not running** (no publisher): "I'm not looking for objects right
   now." A list kept from an earlier run is not used.
 - **Running, nothing to report:** "I don't see any objects."
+- **Running, no list received** (the topic is volatile; see *Limits*): "I'm
+  looking for objects, but I have no list of them yet."
+- **No pose from TF:** "I don't know where I am on the map."
+- **A list with another `schema_version`:** "I can't read the list of objects.",
+  and an error in the log.
+- The list is dropped when its publisher goes away.
 - No service call and no waiting; `mission_node` keeps its one thread.
 - dome_mission no longer calls `/describe_scene` or reads `/oak/detections`.
   dome_semantic's service is left as it is.
@@ -84,41 +90,37 @@ promoted, dropped, wall, unknown), `object_id`, `center`, `size_m`,
 Discovery runs only in `dm discover`. In `dm slam`, `dm explore` and `dm nav2`
 the answer is that the robot is not looking.
 
-## Decisions for the user
+## Decisions
 
-**D1. Which objects the answer lists.**
+The ids are those of the project's decision sheet. Each was settled as the
+draft recommended.
 
-- **a. Those in view (recommended).** Promoted objects within 2.0 m (the
-  proposer's `max_range_m`) and inside the camera's horizontal field of view,
-  about 70 degrees, worked out from the robot's pose in TF. It matches the
-  question and the user's decision of 2026-12-17 (F08) that `list_objects`
-  means what the camera sees now. It cannot tell that one object hides
-  another, and it names an object that was taken away until discovery drops
-  it.
-- b. Every promoted object in the catalogue. Simplest, but it answers "what
-  have you found", not "what do you see".
-- c. Those with a recent `last_seen`. `last_seen` moves only when discovery
-  places a batch, up to 10 s or more late.
-- d. Wait for dome_viz F23's in-view topic, which also says when an object is
-  hidden. Most accurate; it needs work in dome_semantic first.
+**D37. Which objects the answer lists.** Settled by the user, 2026-12-29 (D17).
 
-**D2. Whether the two intents differ.**
+**Those in view**: promoted objects within 2.0 m (the proposer's `max_range_m`)
+of the robot and inside the camera's horizontal field of view, about 70 degrees
+in full (35 on each side of the heading), worked out from the robot's pose in
+TF. It cannot tell that one object hides another, and it names an object that
+was taken away until discovery drops it.
 
-- **a. Same answer (recommended).** Both are described as what the camera sees
-  now.
-- b. `describe_scene` lists the whole catalogue, `list_objects` what is in
-  view.
+Not chosen: the whole catalogue; those with a recent `last_seen`; waiting for
+dome_viz F23's in-view topic.
 
-**D3. Objects with no name.**
+**D38. Whether the two intents differ.** Settled by the user, 2026-12-29 (D17).
 
-- **a. Count them (recommended):** "and two things I have not named yet". With
-  naming off the answer is still true.
-- b. Leave them out.
+**Same answer.** Not chosen: `describe_scene` listing the whole catalogue.
+
+**D39. Objects with no name.** Settled by the user, 2026-12-29 (D17).
+
+**Counted**: "and two things I have not named yet". With naming off the answer
+is still true.
 
 ## Limits
 
 - The catalogue is sent only when discovery publishes. A `mission_node` started
-  after the last publish has no objects until the next one. If that matters in
+  after the last publish has no objects until the next one, and says it has no
+  list yet. `mission_node` runs in dome2's base launch, so this happens when it
+  is restarted while discovery is running. If that matters in
   use, **dome_semantic** would have to latch the topic (transient local).
 
 ## Not included
@@ -143,4 +145,4 @@ Step 3 does not name them. Step 4 says the robot is not looking for objects.
 
 ## Process Gate
 
-After creating this feature file and the corresponding task file, **stop and present the plan to the user**. Do not write any code or content until the user gives explicit approval to proceed.
+Passed: approved by the user, 2026-12-29 (D17).

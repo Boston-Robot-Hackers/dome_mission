@@ -14,7 +14,10 @@ Pure/ROS split (dome_nav L0/L1 convention):
 
 - **`query_replies.py`** and **`query_handlers.py`** — the spoken answers to
   `describe_scene`, `list_objects`, `get_status` and `get_help`: the wording
-  (pure) and the ROS side.
+  (pure) and the ROS side. "What do you see" names the objects in view that
+  label-free discovery holds (`/semantic/discovered`, F10); discovery runs only
+  in `dm discover`. A `mission_node` started after discovery's last publish has
+  no list until the next one.
 
 - **`mission_node.py`** — thin ROS seam: subscribes `/intent`
   (`dome_mission_msgs/Intent`), drives the FSM, executes commands (ExploreArea,

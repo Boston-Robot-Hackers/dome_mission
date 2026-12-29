@@ -16,7 +16,7 @@ directly.
 |---|---|---|
 | dome_control | operator surface | CLI/REPL, operator input → `/intent`, status display, process/launch management |
 | **dome_mission** | **brain** | intent parsing, arbitration, `/mission/state`, query answers, behaviors |
-| dome_semantic | world model | the object map, its persistence, `/semantic/targets`, `/describe_scene` |
+| dome_semantic | world model | the object map, its persistence, `/semantic/targets`, `/semantic/discovered`, `/describe_scene` |
 | dome_nav, Nav2 | motion primitives | `ExploreArea`, `NavigateToPose`, `Spin`, `DriveOnHeading` |
 
 **Where does new code go?**
@@ -41,8 +41,10 @@ dome_control's `behavior_manager_node` moves in:
 
 - **stop**: cancel the active goal, whatever it is.
 - **turn left/right**: Nav2 `Spin`.
-- **queries** (`describe_scene`, `count_objects`, `get_status`): call the
-  service, publish an `/announcement`.
+- **queries**: publish an `/announcement`.
+  - `get_status`: battery level and what the robot is doing.
+  - `describe_scene` and `list_objects` (F10): one answer, the objects **in
+    view**, taken from `/semantic/discovered` and the robot's pose.
 
 Later: patrol (F04), explore within an extent (F06), and the
 Mapping → Discovery → Command phases (`process/02-doc/mission.md`).
@@ -55,6 +57,15 @@ Mapping → Discovery → Command phases (`process/02-doc/mission.md`).
 - **In**: `/semantic/targets` (`SemanticTargetArray`, `dome_semantic_msgs`).
   This is a local copy of the object map, used for label → pose and for filters
   over targets.
+- **In** (F10): `/semantic/discovered` (`DiscoveredObjectArray`,
+  `dome_semantic_msgs`). The catalogue of label-free discovery (dome_semantic
+  F39), which finds objects from depth images with no list of classes. It runs
+  only in `dm discover`.
+  - *In view*: promoted (seen from two viewpoints and not ruled out since),
+    within 2.0 m, and within the camera's 70 degree horizontal field of view
+    (35 degrees on each side of the robot's heading).
+  - The topic is volatile with depth 1. A `mission_node` started after
+    discovery's last publish has no list until the next one, and says so.
 - **Out**: `ExploreArea` action (`dome_nav_msgs`, served by dome_nav).
 - **Out**: Nav2 `NavigateToPose` action. It is called directly, with no
   dome_nav hop.

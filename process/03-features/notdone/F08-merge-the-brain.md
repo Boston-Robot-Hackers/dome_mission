@@ -37,8 +37,8 @@ construction.
 | `stop` | `RobotController.stop_robot()` (zero `/cmd_vel`) | cancel every Nav2 and explorer goal, whoever sent it |
 | `turn_left` / `turn_right` | blocking 90° turn via `RobotController` | Nav2 `Spin` ±90°; refused, aloud, when Nav2 is not running |
 | `get_status` | speeds from `RobotController` | battery level and what the robot is doing, as an `/announcement` |
-| `describe_scene` | `/describe_scene` service → `/announcement` | same, moved as is |
-| `list_objects` | caches `/oak/detections` | same: what the camera sees now, not what is on the map (user, 2026-12-17) |
+| `describe_scene` | `/describe_scene` service → `/announcement` | same, moved as is; since F10, answers from `/semantic/discovered` |
+| `list_objects` | caches `/oak/detections` | same: what the camera sees now, not what is on the map (user, 2026-12-17); since F10, the discovered objects in view, from `/semantic/discovered` |
 | `get_help` | fixed announcement | same |
 
 **Not moved:** `drive_square` (nothing sends it; `dm pattern` in dome2 covers it)
@@ -120,6 +120,7 @@ From dome2's F23, whose decisions the user answered that day.
 - dome_control is archived, not trimmed.
 - The threading model is settled: one thread, no waits in callbacks.
 - `list_objects` answers from `/oak/detections`, not `/semantic/targets`.
+  Replaced by F10: it answers from `/semantic/discovered`.
 
 ## How to Demo
 

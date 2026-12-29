@@ -6,33 +6,36 @@
 
 | Step | Title | Status |
 |---|---|---|
-| TF10.0 | Settle D1 to D3 and the sentences with the user | not done |
-| TF10.1 | Choose the objects to report | not done |
-| TF10.2 | Word the answer | not done |
-| TF10.3 | Both intents answer from `/semantic/discovered` | not done |
-| TF10.4 | Spec | not done |
-| TF10.5 | Tests | not done |
-| TF10.6 | Demo on the robot | not done |
+| TF10.0 | Settle D37 to D39 and the sentences with the user | done 2026-12-29 |
+| TF10.1 | Choose the objects to report | done 2026-12-29 |
+| TF10.2 | Word the answer | done 2026-12-29 |
+| TF10.3 | Both intents answer from `/semantic/discovered` | done 2026-12-29 |
+| TF10.4 | Spec | done 2026-12-29 |
+| TF10.5 | Tests | done 2026-12-29 |
+| TF10.6 | Demo on the robot | not done: needs the robot |
 
-## TF10.0 — Settle D1 to D3 and the sentences with the user
+## TF10.0 — Settle D37 to D39 and the sentences with the user
 
-**Description**: from a real recorded catalogue (a `dm discover` run folder),
-write by hand the sentences the robot would say in each case of F10's
-*Behaviour*, and change them until the user says they are settled. The user
-answers D1 to D3.
+**Description**: the user approved the draft with its recommended options
+(2026-12-29, D17), and the sentences as F10's *Behaviour* words them. They were
+not tried by hand on a recorded catalogue first.
 
-With D1a, also check on the robot's TF that the camera faces forward, and read
-its field of view from `/oak/camera_info`.
+**Camera, checked in files, not on the running robot:**
 
-With D1d, add a step before TF10.1: build dome_viz F23 in **dome_semantic**.
+- It faces forward: `dome2/config/dome3.urdf` mounts it with no yaw off the
+  robot's heading, pitched 4 degrees down.
+- Its horizontal field of view is 69.9 degrees at the lens calibration
+  (dome_vision I08).
 
 **Test**: none; an agreement.
 
 ## TF10.1 — Choose the objects to report
 
 **Description**: a pure function in `query_replies.py`: the object list and the
-robot's pose in `map` give the promoted objects in view (D1a). Range and field
-of view are named constants. A `schema_version` other than 1 is an error.
+robot's pose in `map` give the promoted objects in view (D37). Range and field
+of view are named constants. A `schema_version` other than 1 is an error: it
+is logged, and the answer says the list cannot be read (the node does not
+stop).
 
 **Test** will check: an object ahead within 2.0 m is included; one behind, to
 the side or farther is not; candidate, dropped, wall and unknown objects are
@@ -41,10 +44,10 @@ not.
 ## TF10.2 — Word the answer
 
 **Description**: a pure function: the chosen objects give the sentence settled
-in TF10.0, with names counted and unnamed objects as D3 says.
+in TF10.0, with names counted and unnamed objects as D39 says.
 
-**Test** will check: none, one, several of one name, mixed names, and unnamed
-objects each give the settled sentence.
+**Test** will check: the decision (names counted, unnamed counted) and the
+plurals. The wording of a sentence is not asserted (style guide, *Tests*).
 
 ## TF10.3 — Both intents answer from `/semantic/discovered`
 

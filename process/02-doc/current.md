@@ -4,6 +4,9 @@
 
 ### Status when we left off (2026-12-17)
 
+- **F10 is built** (2026-12-29, approved as D17): "what do you see" answers from
+  label-free discovery's `/semantic/discovered`. Owed: rebuild, then the robot
+  demo (TF10.6).
 - **F08 is built, as dome2's TF23.4** (TF08.1 to TF08.5). `mission_node` handles
   every `/intent`, a typed `dome_mission_msgs/Intent`: a stop that cancels every
   goal, turns through Nav2's `Spin`, spoken answers, pose from TF.
